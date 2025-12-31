@@ -22,6 +22,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "mpu6050.h"
+#include "string.h"
+#include "math.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,6 +51,54 @@ TIM_HandleTypeDef htim1;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
+// ==== Flash 저장 주소 (Flash 끝 1KB 사용 예) ====
+#define FLASH_PAGE_ADDR (0x0801FC00) // STM32F103C8 기준 (64KB Flash)
+#define BIAS_MAGIC_KEY 0xA5A5A5A5    // 데이터 유효성 식별용
+#define MAX_BIAS_SLOTS 4             // 여러 인덱스로 저장 가능
+
+// -----------------------------------------------------------------------------
+// Voice Address Map (AP58M1 사운드 모듈 등)
+// -----------------------------------------------------------------------------
+//  ADDRESS   VOICE NAME
+// -----------------------------------------------------------------------------
+//   1        perfect
+//   2        good
+//   3        far left
+//   4        far right
+//   5        slightly left
+//   6        slightly right
+//   7        Power on
+//   8        Power off
+//   9        aiming
+//  10        reset
+//  11        volume1
+//  12        volume2
+//  13        volume3
+//  14        volume4
+// -----------------------------------------------------------------------------
+
+#define VOICE_PERFECT 0x01
+#define VOICE_GOOD 0x02
+#define VOICE_FAR_LEFT 0x03
+#define VOICE_FAR_RIGHT 0x04
+#define VOICE_SLIGHTLY_LEFT 0x05
+#define VOICE_SLIGHTLY_RIGHT 0x06
+#define VOICE_POWER_ON 0x07
+#define VOICE_POWER_OFF 0x0A
+#define VOICE_AIMING 0x08
+#define VOICE_RESET 0x09
+#define VOICE_VOLUME1 0x0B
+#define VOICE_VOLUME2 0x0C
+#define VOICE_VOLUME3 0x0D
+#define VOICE_VOLUME4 0x0E
+
+typedef struct
+{
+  uint32_t magic;
+  uint8_t index;
+  float gyroBiasY_dps;
+  uint32_t crc;
+} BiasRecord_t;
 
 #ifdef __GNUC__
 /* GNU GCC 컴파일러용 printf 리디렉션 */
@@ -72,19 +122,40 @@ static void MX_TIM1_Init(void);
 static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 void Sound_Command(uint8_t n);
+uint16_t Read_ADC_Value(void);
+uint32_t simple_crc32(const void *data, size_t len);
+bool LoadGyroBias(uint8_t index, float *biasOut);
+bool SaveGyroBias(uint8_t index, float bias);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 // mpu6050_t mpu;
 mpu6050_t mpu = {0};
+
 volatile uint32_t tim1_ms = 0;   // TIM1이 1ms마다 증가시킬 카운터
 volatile uint32_t tim1s_ms = 0;  // TIM1이 1ms마다 증가시킬 카운터
 volatile uint32_t tim100_ms = 0; // TIM1이 100ms마다 증가시킬 카운터
 
+volatile uint32_t click_count_timer = 0;  // TIM1이 100ms마다 증가시킬 카운터
+volatile uint32_t click_count_timer1 = 0; // TIM1이 100ms마다 증가시킬 카운터
+uint8_t click_termninal_timer = 0;        // TIM1이 100ms마다 증가시킬 카운터
+
 uint8_t btn_press_start = 0;      // 눌린 시각(ms)
+uint8_t btn_press_check = 0;      // 눌린 시각(ms)
 uint8_t btn_long_active = 0;      // 길게 누름 이미 처리했는지 여부
 const uint32_t LONG_PRESS_MS = 3; // 3초 이상 누름 기준
+
+uint8_t start_test = 0;
+uint8_t last_test = 0;
+uint8_t upvol = 0;
+
+uint8_t click_count = 0;
+uint32_t last_toggle = 0;
+float ang = 0;
+float voltage = 0;
+
+float bias = 0;
 
 /* USER CODE END 0 */
 
@@ -97,7 +168,8 @@ int main(void)
 
   /* USER CODE BEGIN 1 */
   static uint8_t btn_prev = 0;     // 직전 안정 상태 (1: not pressed, 0: pressed)
-  static uint8_t btn_vol_prev = 0; // 직전 안정 상태 (1: not pressed, 0: pressed)
+  static uint8_t btn_vol_prev = 1; // 직전 안정 상태 (1: not pressed, 0: pressed)
+
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -133,11 +205,9 @@ int main(void)
   HAL_Delay(10);
   printf("=== STM32 UART printf test ===\r\n");
 
-  //Sound_Command(0x01);
+  Sound_Command(0x00);
 
-  HAL_Delay(100);
-
-  //Sound_Command(0x02);
+  HAL_Delay(500);
 
   //-------------------------------------------------------------------------
   // ... init들 (I2C/UART/TIM1 1ms tick) ...
@@ -160,6 +230,8 @@ int main(void)
     Error_Handler();
   }
   mpu6050_setCalmThreshold(&mpu, 1.2f); // 현장 노이즈 많으면 올림
+
+  HAL_Delay(1000);
 
   //-------------------------------------------------------------------------
   // HAL_Delay(100);
@@ -191,14 +263,54 @@ int main(void)
 
   //-------------------------------------------------------------------------
 
-  HAL_Delay(500);
-
   HAL_GPIO_WritePin(POWER_OUT_GPIO_Port, POWER_OUT_Pin, GPIO_PIN_SET);   // POWER_OUT = 1
   HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_SET); // STATUS_LED = 1
 
+  // HAL_Delay(1000);
+  btn_press_start = 0;
+
+  Sound_Command(VOICE_POWER_ON); // power on sound
+
+  while (1)
+  {
+    uint8_t btn_raw = (HAL_GPIO_ReadPin(BUTTOM_IN_GPIO_Port, BUTTOM_IN_Pin) == GPIO_PIN_RESET) ? 0 : 1;
+    static uint8_t start_cnt = 0;
+    if (btn_raw != btn_prev)
+    {
+      if (btn_raw)
+      {
+        start_cnt++;
+      }
+      btn_prev = btn_raw;
+    }
+    if (start_cnt >= 3)
+    {
+      start_cnt = 0;
+      Sound_Command(VOICE_GOOD);
+      SaveGyroBias(0, mpu.gyroBiasY_dps);
+    }
+
+    if (btn_press_start > 1)
+    {
+      break;
+    }
+  }
+
+  // ① 시도: Flash에서 불러오기
+  if (LoadGyroBias(0, &bias))
+  {
+    mpu.gyroBiasY_dps = bias;
+    printf("Load Bias from Flash: %.6f dps\r\n", bias);
+  }
+  else
+  {
+    printf("No valid Bias in Flash = %.6f dps\r\n", mpu.gyroBiasY_dps);
+  }
+
+  btn_prev = 0;
   tim1_ms = 0;
-  uint32_t next_tick = tim1_ms + 100;  // 첫 실행 시각 = 지금 +10ms
-  uint32_t next_tick1 = tim1_ms + 200; // 첫 실행 시각 = 지금 +10ms
+  btn_press_start = 0;
+  uint32_t next_tick1 = tim1_ms + 100; // 첫 실행 시각 = 지금 +10ms
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -207,40 +319,69 @@ int main(void)
   {
     if ((int32_t)(tim1_ms - next_tick1) >= 0)
     {
-      next_tick1 += 200;
-      uint8_t btn_raw = (HAL_GPIO_ReadPin(BUTTOM_IN_GPIO_Port, BUTTOM_IN_Pin) == GPIO_PIN_RESET) ? 0 : 1;
+      next_tick1 += 100;
+
+      uint16_t adc_val = Read_ADC_Value();
+      voltage = (3.3f * adc_val) / 4095.0f; // 12비트 ADC → 전압 변환
+      // printf("ADC=%4u (%.2f V)\r\n", adc_val, voltage);
+
       uint8_t btn_volume = (HAL_GPIO_ReadPin(VOLUME_IN_GPIO_Port, VOLUME_IN_Pin) == GPIO_PIN_RESET) ? 0 : 1;
+
+      uint8_t btn_raw = (HAL_GPIO_ReadPin(BUTTOM_IN_GPIO_Port, BUTTOM_IN_Pin) == GPIO_PIN_RESET) ? 0 : 1;
 
       if (btn_raw != btn_prev)
       {
         if (btn_raw)
         {
-          printf(" reset to 0\r\n");
+          // printf(" reset to 0\r\n");
           btn_press_start = 0;
+          btn_press_check = 1;
         }
         else
         {
+          btn_press_check = 0;
 
           if (btn_press_start >= 3)
           {
-            printf("Long press (%d) \r\n", btn_press_start);
-            // HAL_Delay(100);
-            HAL_GPIO_WritePin(POWER_OUT_GPIO_Port, POWER_OUT_Pin, GPIO_PIN_RESET); // POWER_OUT = 1
           }
           else
           {
-            Sound_Command(0x02);
-            printf("Short press (%d) → Angle reset\r\n", btn_press_start);
-            //mpu6050_reset_angleY(&mpu);
+            click_count++;
+            click_count_timer = 1000;
 
-            if (!mpu6050_begin_angleY(&mpu, /*calmThDps=*/0.8f, /*calib_samples=*/600))
+            if (click_count > 1)
             {
-              printf("AngleY begin fail\r\n");
-              Error_Handler();
-            }
-            mpu6050_setCalmThreshold(&mpu, 1.2f); // 현장 노이즈 많으면 올림
+              click_count_timer1 = 0;
+              click_count = 0;
 
-            HAL_Delay(50);
+              if (start_test == 1)
+              {
+
+                mpu6050_reset_angleY(&mpu);
+                ang = 0.0f;
+                start_test = 0;
+                Sound_Command(VOICE_RESET); // reset
+              }
+            }
+            else
+            {
+              if (start_test == 0)
+              {
+                mpu6050_reset_angleY(&mpu);
+                mpu.angleY_deg = 0.0f;
+
+                Sound_Command(VOICE_AIMING); // aiming start sound
+                printf("Short press (%d) → Angle reset\r\n", btn_press_start);
+                HAL_Delay(1);
+                start_test = 1;
+                click_termninal_timer = 90;
+              }
+              else
+              {
+                click_count_timer1 = 1000;
+                click_termninal_timer = 90;
+              }
+            }
 
             // tim1_ms = 0;
           }
@@ -248,42 +389,182 @@ int main(void)
         btn_prev = btn_raw;
       }
 
-      if (btn_volume != btn_vol_prev)
+      if ((btn_press_check) && (btn_press_start >= 3))
       {
-        if (btn_volume)
+        btn_press_check = 0;
+        printf("Long press (%d) \r\n", btn_press_start);
+        start_test = 0;
+        Sound_Command(VOICE_POWER_OFF); // power off sound
+        HAL_Delay(2000);
+        HAL_GPIO_WritePin(POWER_OUT_GPIO_Port, POWER_OUT_Pin, GPIO_PIN_RESET); // POWER_OUT = 1
+      }
+
+      if (start_test == 0)
+      {
+        // mpu6050_reset_angleY(&mpu);
+        // mpu.angleY_deg = 0.0f;
+        // HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_SET); // STATUS_LED = 1
+        if (btn_volume != btn_vol_prev)
         {
-          printf(" Volume button pressed\r\n");
+          if (btn_volume)
+          {
+            printf(" Volume button pressed\r\n");
+
+            upvol++;
+            if (upvol > 3)
+            {
+              upvol = 0;
+            }
+            switch (upvol)
+            {
+            case 0:
+              Sound_Command(0xe5);
+              printf("set volume (0xe5)\r\n");
+              HAL_Delay(500);
+              Sound_Command(VOICE_VOLUME1);
+              break;
+
+            case 1:
+              Sound_Command(0xe8);
+              printf("set volume (0xe8)\r\n");
+              HAL_Delay(500);
+              Sound_Command(VOICE_VOLUME2);
+              break;
+
+            case 2:
+              Sound_Command(0xeb);
+              printf("set volume (0xed)\r\n");
+              HAL_Delay(500);
+              Sound_Command(VOICE_VOLUME3);
+              break;
+
+            case 3:
+              Sound_Command(0xef);
+              printf("set volume (0xef)\r\n");
+              HAL_Delay(500);
+              Sound_Command(VOICE_VOLUME4);
+              break;
+
+              // case 4:
+              //   Sound_Command(0xef);
+              //   printf("set volume (0xef)\r\n");
+              //   break;
+            }
+          }
+          else
+          {
+            printf(" Volume button not pressed\r\n");
+          }
+          btn_vol_prev = btn_volume;
+        }
+
+        if (voltage < 0.8f)
+        {
+          HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_RESET); // STATUS_LED = 0
         }
         else
         {
-          printf(" Volume button not pressed\r\n");
+          HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_SET); // STATUS_LED = 1
         }
-        btn_vol_prev = btn_volume;
+      }
+      else
+      {
+
+        if (HAL_GetTick() - last_toggle >= 100) // 100 ms마다
+        {
+          last_toggle = HAL_GetTick();
+
+          HAL_GPIO_TogglePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin);
+          // 또는 명시적 On/Off:
+          // HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_RESET);
+          // HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, GPIO_PIN_SET);
+        }
+
+        if (click_termninal_timer == 0)
+        {
+          mpu6050_reset_angleY(&mpu);
+          ang = 0.0f;
+          start_test = 0;
+          Sound_Command(VOICE_RESET); // reset
+        }
+      }
+
+      if (last_test == 1)
+      {
+        // start_test = 0;
+        last_test = 0;
+
+        float target;
+
+        // ① 기울기 부호에 따라 기준각 결정
+        if (ang >= 0)
+          target = 90.0f; // 오른쪽(+)
+        else
+          target = -90.0f; // 왼쪽(-)
+
+        // ② 실제 차이 계산
+        float diff = ang - target;
+
+        // ③ 절대값 기준 비교
+        if (fabsf(diff) <= 1.5f)
+        {
+
+          start_test = 0;
+          printf("PERFECT (1)\r\n");
+          Sound_Command(VOICE_PERFECT); // 0x01
+          HAL_Delay(200);
+        }
+        else if (fabsf(diff) <= 3.0f)
+        {
+          // start_test = 1;
+
+          printf("GOOD (2)\r\n");
+          Sound_Command(VOICE_GOOD); // 0x02
+          HAL_Delay(200);
+        }
+        else if (diff > 3.0f && diff <= 4.5f)
+        {
+
+          printf("SLIGHTLY RIGHT (3)\r\n");
+
+          Sound_Command(VOICE_FAR_RIGHT); // 0x04
+          HAL_Delay(200);
+        }
+        else if (diff < -3.0f && diff >= -4.5f)
+        {
+
+          printf("SLIGHTLY LEFT (4)\r\n");
+          Sound_Command(VOICE_SLIGHTLY_LEFT); // 0x05
+          HAL_Delay(200);
+        }
+        else if (diff > 4.5f)
+        {
+
+          printf("FAR RIGHT (5)\r\n");
+          Sound_Command(VOICE_FAR_LEFT); // 0x03
+          HAL_Delay(200);
+        }
+        else if (diff < -4.5f)
+        {
+
+          printf("FAR LEFT (6)\r\n");
+          Sound_Command(VOICE_SLIGHTLY_RIGHT); // 0x06
+
+          HAL_Delay(200);
+        }
+        else
+        {
+        }
       }
     }
-    if ((int32_t)(tim1_ms - next_tick) >= 0)
-    {
-      next_tick += 100;
 
-      //----------------------------------------------------
-      mpu6050_update_angleY(&mpu);
+    /* USER CODE END WHILE */
 
-      float ang = mpu6050_angleY_deg(&mpu);
-      float ang360 = mpu6050_angleY_deg360(&mpu);
+    /* USER CODE BEGIN 3 */
 
-      // 로그 빈도는 테스트 중만 10ms로, 평소엔 20~50ms 권장 (UART 블로킹 영향↓)
-      printf("Y angle: %7.2f deg \r\n", ang);
-
-      //----------------------------------------------------
-
-      /* USER CODE END WHILE */
-
-      /* USER CODE BEGIN 3 */
-    }
+    /* USER CODE END 3 */
   }
-  /* USER CODE END 3 */
 }
-
 /**
  * @brief System Clock Configuration
  * @retval None
@@ -568,24 +849,139 @@ void Sound_Command(uint8_t n)
   HAL_Delay(5); // Tstop (원본 5ms)
 }
 
+// 단일 ADC 값을 읽어 반환 (0~4095)
+uint16_t Read_ADC_Value(void)
+{
+  HAL_ADC_Start(&hadc1);                   // 변환 시작
+  HAL_ADC_PollForConversion(&hadc1, 10);   // 변환 완료 대기 (timeout=10ms)
+  uint16_t val = HAL_ADC_GetValue(&hadc1); // 변환 결과 읽기
+  HAL_ADC_Stop(&hadc1);                    // 변환 정지
+  return val;
+}
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM1) // TIM1이 1ms 주기로 들어옴
   {
     tim1_ms++;
     tim1s_ms++;
-    if (tim1s_ms > 99)
+    if (click_count_timer)
+    {
+      click_count_timer--;
+      if (click_count_timer == 0)
+      {
+        click_count = 0;
+      }
+    }
+    if (click_count_timer1)
+    {
+      click_count_timer1--;
+      if (click_count_timer1 == 0)
+      {
+        last_test = 1;
+      }
+    }
+
+    if (tim1s_ms >= 100)
     {
       tim1s_ms = 0;
       tim100_ms++;
+
+      if (start_test)
+      {
+        //----------------------------------------------------
+        mpu6050_update_angleY(&mpu);
+
+        ang = mpu6050_angleY_deg(&mpu);
+        // float ang360 = mpu6050_angleY_deg360(&mpu);
+
+        // 로그 빈도는 테스트 중만 10ms로, 평소엔 20~50ms 권장 (UART 블로킹 영향↓)
+        // printf("Y angle: %7.2f deg \r\n", ang);
+
+        printf("Y angle: %7.2f deg | BiasY: %+8.5f dps\r\n", ang, mpu.gyroBiasY_dps);
+      }
     }
     if (tim100_ms > 9)
     {
       tim100_ms = 0;
       btn_press_start++;
+      if (click_termninal_timer > 0)
+      {
+        click_termninal_timer--;
+      }
     }
   }
 }
+
+// CRC32 계산 (간단 버전)
+uint32_t simple_crc32(const void *data, size_t len)
+{
+  uint32_t crc = 0xFFFFFFFF;
+  const uint8_t *p = data;
+  while (len--)
+  {
+    crc ^= *p++;
+    for (uint8_t i = 0; i < 8; i++)
+      crc = (crc >> 1) ^ (0xEDB88320U & (-(int32_t)(crc & 1)));
+  }
+  return ~crc;
+}
+
+// Flash에서 Bias 값 불러오기
+bool LoadGyroBias(uint8_t index, float *biasOut)
+{
+  BiasRecord_t rec;
+  memcpy(&rec, (void *)FLASH_PAGE_ADDR, sizeof(BiasRecord_t));
+
+  if (rec.magic == BIAS_MAGIC_KEY &&
+      rec.index == index &&
+      rec.crc == simple_crc32(&rec, sizeof(BiasRecord_t) - sizeof(uint32_t)))
+  {
+    *biasOut = rec.gyroBiasY_dps;
+    return true;
+  }
+  return false;
+}
+
+// Flash에 Bias 값 저장
+bool SaveGyroBias(uint8_t index, float bias)
+{
+  HAL_FLASH_Unlock();
+
+  // 기존 페이지 지우기
+  FLASH_EraseInitTypeDef erase = {0};
+  uint32_t pageError = 0;
+  erase.TypeErase = FLASH_TYPEERASE_PAGES;
+  erase.PageAddress = FLASH_PAGE_ADDR;
+  erase.NbPages = 1;
+  if (HAL_FLASHEx_Erase(&erase, &pageError) != HAL_OK)
+  {
+    HAL_FLASH_Lock();
+    return false;
+  }
+
+  // 새로운 레코드 구성
+  BiasRecord_t rec = {0};
+  rec.magic = BIAS_MAGIC_KEY;
+  rec.index = index;
+  rec.gyroBiasY_dps = bias;
+  rec.crc = simple_crc32(&rec, sizeof(BiasRecord_t) - sizeof(uint32_t));
+
+  // 플래시에 기록
+  uint32_t *p = (uint32_t *)&rec;
+  for (uint32_t i = 0; i < sizeof(BiasRecord_t) / 4; i++)
+  {
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, FLASH_PAGE_ADDR + i * 4, p[i]) != HAL_OK)
+    {
+      HAL_FLASH_Lock();
+      return false;
+    }
+  }
+
+  HAL_FLASH_Lock();
+  return true;
+}
+
 /* USER CODE END 4 */
 
 /**
